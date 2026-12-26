@@ -40,6 +40,10 @@ export interface VoiceNavCallbacks {
   onStopSpeaking?: () => void;
   onFireDrop?: (payload?: 'water' | 'retardant') => void;
   onFirePayload?: (payload: 'water' | 'retardant') => void;
+  onFlyPathway?: (query: string) => void;
+  onPathwayControl?: (
+    action: 'faster' | 'slower' | 'higher' | 'lower' | 'pause' | 'resume' | 'reverse'
+  ) => void;
   onCancel?: () => void;
   onStatusChange?: (enabled: boolean, statusText: string) => void;
   onDebugLog?: (event: string, data: Record<string, unknown>) => void;
@@ -59,6 +63,17 @@ const DROP_RETARDANT_REGEX = /\b(?:drop|release)\s+(?:the\s+)?(?:fire\s+)?retard
 const DROP_WATER_REGEX = /\b(?:drop|release)\s+(?:the\s+)?water\b|\bwater\s*bomb\b|\bdrop\s+now\b/i;
 const SWITCH_RETARDANT_REGEX = /\b(?:switch\s+to|use|select|load)\s+(?:fire\s+)?retardant\b/i;
 const SWITCH_WATER_REGEX = /\b(?:switch\s+to|use|select|load)\s+water\b/i;
+const PATHWAY_FLY_REGEX =
+  /\b(?:fly|start|follow|autopilot)\s+(?:the\s+)?(.+)/i;
+const PATHWAY_KEYWORDS_REGEX =
+  /\b(?:pathway|trail|track|route|great\s*wall|silk\s*road|kokoda|great\s*ocean|milford|inca|amalfi|karakoram|na\s*pali|overland|west\s*highland|drakensberg|dolomites|atacama|iceland|grose\s*valley|mount\s*fuji|mt\s*fuji|mount\s*cook|mt\s*cook|aoraki|matterhorn|grand\s*canyon)\b/i;
+const AP_FASTER_REGEX = /\b(?:fly\s+faster|speed\s+up|faster)\b/i;
+const AP_SLOWER_REGEX = /\b(?:fly\s+slower|slow\s+down|slower)\b/i;
+const AP_HIGHER_REGEX = /\b(?:fly\s+higher|climb\s+higher|higher)\b/i;
+const AP_LOWER_REGEX = /\b(?:fly\s+lower|go\s+lower|lower)\b/i;
+const AP_PAUSE_REGEX = /\b(?:pause\s+autopilot|pause\s+pathway|pause\s+route)\b/i;
+const AP_RESUME_REGEX = /\b(?:resume\s+autopilot|resume\s+pathway|resume\s+route|continue\s+route)\b/i;
+const AP_REVERSE_REGEX = /\b(?:reverse\s+(?:the\s+)?route|reverse\s+(?:the\s+)?pathway|turn\s+around)\b/i;
 const CANCEL_REGEX = /\b(?:stop|cancel|abort)\b/i;
 
 export class VoiceNavCommand {
@@ -218,8 +233,34 @@ export class VoiceNavCommand {
           if (this.suppressed || now < this.suppressedUntil) continue;
           if (now - this.lastCommandAt < 1200) continue;
 
+          const pwFlyMatch = phrase.match(PATHWAY_FLY_REGEX);
           const gotoMatch = phrase.match(GOTO_REGEX);
-          if (gotoMatch && gotoMatch[1]) {
+          if (pwFlyMatch && pwFlyMatch[1] && PATHWAY_KEYWORDS_REGEX.test(phrase) && this.cb.onFlyPathway) {
+            const q = pwFlyMatch[1].replace(/[.!?,;]+$/g, '').trim();
+            this.lastCommandAt = now;
+            this.cb.onFlyPathway(q);
+          } else if (AP_PAUSE_REGEX.test(phrase) && this.cb.onPathwayControl) {
+            this.lastCommandAt = now;
+            this.cb.onPathwayControl('pause');
+          } else if (AP_RESUME_REGEX.test(phrase) && this.cb.onPathwayControl) {
+            this.lastCommandAt = now;
+            this.cb.onPathwayControl('resume');
+          } else if (AP_REVERSE_REGEX.test(phrase) && this.cb.onPathwayControl) {
+            this.lastCommandAt = now;
+            this.cb.onPathwayControl('reverse');
+          } else if (AP_FASTER_REGEX.test(phrase) && this.cb.onPathwayControl) {
+            this.lastCommandAt = now;
+            this.cb.onPathwayControl('faster');
+          } else if (AP_SLOWER_REGEX.test(phrase) && this.cb.onPathwayControl) {
+            this.lastCommandAt = now;
+            this.cb.onPathwayControl('slower');
+          } else if (AP_HIGHER_REGEX.test(phrase) && this.cb.onPathwayControl) {
+            this.lastCommandAt = now;
+            this.cb.onPathwayControl('higher');
+          } else if (AP_LOWER_REGEX.test(phrase) && this.cb.onPathwayControl) {
+            this.lastCommandAt = now;
+            this.cb.onPathwayControl('lower');
+          } else if (gotoMatch && gotoMatch[1]) {
             const place = gotoMatch[1].replace(/[.!?,;]+$/g, '').trim();
             if (place.length >= 2) {
               this.lastCommandAt = now;

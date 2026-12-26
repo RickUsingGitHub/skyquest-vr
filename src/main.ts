@@ -25,6 +25,13 @@ import { APP_VERSION } from './version';
 import { AirTrafficManager, TrafficSummary } from './world/AirTrafficManager';
 import { BushfireManager, BushfireTelemetry } from './world/BushfireManager';
 import {
+  FAMOUS_PATHWAYS,
+  getPathwayById,
+  matchPathwayByQuery,
+  PATHWAY_GROUPS
+} from './world/FamousPathways';
+import { PathwayAutopilot, PathwayTelemetry } from './world/PathwayAutopilot';
+import {
   computeSolarState,
   fetchLiveWeather,
   formatHourLabel,
@@ -514,6 +521,7 @@ class FszoomApp {
   private world: WorldManager;
   private skyCourse: SkyCourseManager;
   private bushfire: BushfireManager;
+  private pathwayAutopilot: PathwayAutopilot;
   private specialOps: SpecialOpsManager;
   private airTraffic: AirTrafficManager;
   private physics: FlightDynamics;
@@ -561,6 +569,7 @@ class FszoomApp {
   private envRequestSeq = 0;
   private lastCourseTel: CourseTelemetry | null = null;
   private lastFireTel: BushfireTelemetry | null = null;
+  private lastPathwayTel: PathwayTelemetry | null = null;
   private lastOpsStatus: OpsEventStatus | null = null;
   private vrFireDropHeld = false;
   private lastTrafficSummary: TrafficSummary | null = null;
@@ -645,6 +654,23 @@ class FszoomApp {
   private btnFireDrop = document.getElementById('btn-fire-drop') as HTMLButtonElement;
   private btnFirePayload = document.getElementById('btn-fire-payload') as HTMLButtonElement;
   private btnFireNextWave = document.getElementById('btn-fire-next-wave') as HTMLButtonElement;
+  private pathwayPickerWrap = document.getElementById('pathway-picker-wrap')!;
+  private selectPathway = document.getElementById('select-pathway') as HTMLSelectElement;
+  private pathwayDesc = document.getElementById('pathway-desc')!;
+  private pathwayHudCard = document.getElementById('pathway-hud-card')!;
+  private pathwayHudTitle = document.getElementById('pathway-hud-title')!;
+  private pathwayStatusPill = document.getElementById('pathway-status-pill')!;
+  private pathwayProgressFill = document.getElementById('pathway-progress-fill')!;
+  private pathwayHudMeta = document.getElementById('pathway-hud-meta')!;
+  private btnApSpeedDown = document.getElementById('btn-ap-speed-down') as HTMLButtonElement;
+  private valApSpeed = document.getElementById('val-ap-speed')!;
+  private btnApSpeedUp = document.getElementById('btn-ap-speed-up') as HTMLButtonElement;
+  private btnApAltDown = document.getElementById('btn-ap-alt-down') as HTMLButtonElement;
+  private valApAlt = document.getElementById('val-ap-alt')!;
+  private btnApAltUp = document.getElementById('btn-ap-alt-up') as HTMLButtonElement;
+  private btnApPause = document.getElementById('btn-ap-pause') as HTMLButtonElement;
+  private btnApReverse = document.getElementById('btn-ap-reverse') as HTMLButtonElement;
+  private hudSelectPathway = document.getElementById('hud-select-pathway') as HTMLSelectElement;
   private hudSeatVal = document.getElementById('hud-seat-val')!;
   private hudEngVol = document.getElementById('hud-eng-vol') as HTMLInputElement;
   private hudEngVolVal = document.getElementById('hud-eng-vol-val')!;
@@ -751,6 +777,24 @@ class FszoomApp {
         this.bushfire.setPayloadType(payload);
         this.syncFirePayloadBtn();
       },
+      onFlyPathway: (query) => {
+        const matched = matchPathwayByQuery(query);
+        if (matched) {
+          this.launchPathwayById(matched.id);
+        } else {
+          void this.startSuperTravelTo(query);
+        }
+      },
+      onPathwayControl: (action) => {
+        if (this.settings.launchScenario !== 'pathway') return;
+        if (action === 'faster') this.pathwayAutopilot.adjustSpeedKmh(30);
+        else if (action === 'slower') this.pathwayAutopilot.adjustSpeedKmh(-30);
+        else if (action === 'higher') this.pathwayAutopilot.adjustAglM(40);
+        else if (action === 'lower') this.pathwayAutopilot.adjustAglM(-40);
+        else if (action === 'pause') this.pathwayAutopilot.setPaused(true);
+        else if (action === 'resume') this.pathwayAutopilot.setPaused(false);
+        else if (action === 'reverse') this.pathwayAutopilot.toggleReversed();
+      },
       onCancel: () => {
         this.abortSuperTravel();
       },
@@ -771,6 +815,7 @@ class FszoomApp {
         this.audio.speakAtc('Zoom One, fantastic run, course complete!');
       }
     });
+    this.pathwayAutopilot = new PathwayAutopilot(this.scene);
     this.bushfire = new BushfireManager(this.scene, {
       onDropStart: (payload) => {
         this.audio.playWaterDrop(payload === 'retardant');
@@ -977,6 +1022,7 @@ class FszoomApp {
       useProceduralBay: false,
       tilesQuality: 'high',
       locationId: 'sydney',
+      pathwayId: 'great_wall',
       customLat: -33.8568,
       customLon: 151.2153,
       customAltM: 280
@@ -1123,11 +1169,50 @@ class FszoomApp {
       optBtn.addEventListener('click', () => {
         const val = (optBtn as HTMLElement).dataset.value as LaunchScenario;
         this.settings.launchScenario = val;
+        if (val === 'pathway') {
+          this.pathwayAutopilot.loadPathway(this.settings.pathwayId);
+        }
         this.syncScenarioUi();
         this.syncScenarioWorldObjects();
         this.saveSettings();
         closeScenarioMenu();
       });
+    });
+
+    this.populatePathwaySelects();
+    this.selectPathway.addEventListener('change', () => {
+      this.settings.pathwayId = this.selectPathway.value;
+      this.pathwayAutopilot.loadPathway(this.settings.pathwayId);
+      this.syncScenarioUi();
+      this.saveSettings();
+    });
+    this.hudSelectPathway.addEventListener('change', () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.launchPathwayById(this.hudSelectPathway.value);
+    });
+    this.btnApSpeedDown.addEventListener('click', () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.pathwayAutopilot.adjustSpeedKmh(-25);
+    });
+    this.btnApSpeedUp.addEventListener('click', () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.pathwayAutopilot.adjustSpeedKmh(25);
+    });
+    this.btnApAltDown.addEventListener('click', () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.pathwayAutopilot.adjustAglM(-30);
+    });
+    this.btnApAltUp.addEventListener('click', () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.pathwayAutopilot.adjustAglM(30);
+    });
+    this.btnApPause.addEventListener('click', () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.pathwayAutopilot.togglePaused();
+    });
+    this.btnApReverse.addEventListener('click', () => {
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+      this.pathwayAutopilot.toggleReversed();
     });
     document.addEventListener('pointerdown', (e) => {
       if (this.scenarioMenu.classList.contains('hidden')) return;
@@ -1616,6 +1701,19 @@ class FszoomApp {
             : '🗺️ Place Names: OFF';
           this.fallbackBannerTimer = 2.0;
         }
+      } else if (
+        this.simRunning &&
+        this.settings.launchScenario === 'pathway' &&
+        this.menuModal.classList.contains('hidden') &&
+        this.helpModal.classList.contains('hidden') &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
+        if (e.code === 'Comma') this.pathwayAutopilot.adjustSpeedKmh(-25);
+        else if (e.code === 'Period') this.pathwayAutopilot.adjustSpeedKmh(25);
+        else if (e.code === 'Semicolon') this.pathwayAutopilot.adjustAglM(-30);
+        else if (e.code === 'Quote') this.pathwayAutopilot.adjustAglM(30);
       }
     });
   }
@@ -2324,6 +2422,30 @@ class FszoomApp {
     startAltM: number;
     headingDeg: number;
   } {
+    if (this.settings.launchScenario === 'pathway') {
+      const pw = getPathwayById(this.settings.pathwayId);
+      const p0 = pw.waypoints[0];
+      const p1 = pw.waypoints[1] || p0;
+      const dLon = THREE.MathUtils.degToRad(p1.lon - p0.lon);
+      const lat1 = THREE.MathUtils.degToRad(p0.lat);
+      const lat2 = THREE.MathUtils.degToRad(p1.lat);
+      const hdg =
+        (THREE.MathUtils.radToDeg(
+          Math.atan2(
+            Math.sin(dLon) * Math.cos(lat2),
+            Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon)
+          )
+        ) +
+          360) %
+        360;
+      return {
+        lat: p0.lat,
+        lon: p0.lon,
+        baseElevationM: p0.elevM,
+        startAltM: pw.defaultAglM,
+        headingDeg: hdg
+      };
+    }
     if (this.settings.locationId === 'custom') {
       return {
         lat: this.settings.customLat,
@@ -2434,6 +2556,47 @@ class FszoomApp {
     syncLocationManagers(this.world.isUsingGoogleTiles);
   }
 
+  private populatePathwaySelects(): void {
+    const fill = (el: HTMLSelectElement) => {
+      el.innerHTML = '';
+      for (const grp of PATHWAY_GROUPS) {
+        const og = document.createElement('optgroup');
+        og.label = grp;
+        for (const pw of FAMOUS_PATHWAYS.filter((p) => p.group === grp)) {
+          const opt = document.createElement('option');
+          opt.value = pw.id;
+          opt.textContent = `${pw.name} (${pw.country})`;
+          og.appendChild(opt);
+        }
+        el.appendChild(og);
+      }
+      el.value = this.settings.pathwayId;
+    };
+    fill(this.selectPathway);
+    fill(this.hudSelectPathway);
+  }
+
+  private launchPathwayById(pathwayId: string): void {
+    this.settings.pathwayId = pathwayId;
+    this.settings.launchScenario = 'pathway';
+    const pw = this.pathwayAutopilot.loadPathway(pathwayId);
+    const pose = this.pathwayAutopilot.getStartPose();
+    this.syncScenarioUi();
+    this.saveSettings();
+
+    if (this.world.isUsingGoogleTiles) {
+      this.world.recenterGoogleOrigin(pose.lat, pose.lon, pose.baseElevationM);
+      this.world.resetGroundSample();
+    } else {
+      this.loadSelectedWorld();
+    }
+    this.syncScenarioWorldObjects();
+    this.refreshEnvironment(true);
+    this.resetFlight();
+    this.fallbackBannerText = `🗺️ ${pw.name} · Autopilot Engaged`;
+    this.fallbackBannerTimer = 3.5;
+  }
+
   private syncScenarioUi(): void {
     const val = this.settings.launchScenario;
     this.scenarioMenu.querySelectorAll('.custom-select-option').forEach((optEl) => {
@@ -2448,6 +2611,12 @@ class FszoomApp {
         }
       }
     });
+    const isPathway = val === 'pathway';
+    this.pathwayPickerWrap.classList.toggle('hidden', !isPathway);
+    const pw = getPathwayById(this.settings.pathwayId);
+    this.selectPathway.value = pw.id;
+    this.hudSelectPathway.value = pw.id;
+    this.pathwayDesc.textContent = `${pw.country} — ${pw.description}`;
   }
 
   private syncFirePayloadBtn(): void {
@@ -2461,6 +2630,8 @@ class FszoomApp {
     if (this.pureMapView) {
       this.skyCourse.setEnabled(false);
       this.bushfire.setEnabled(false);
+      this.pathwayAutopilot.setEnabled(this.settings.launchScenario === 'pathway');
+      this.pathwayAutopilot.setVisualsVisible(false);
       this.interactor.setBushfireActive(false);
       this.specialOps.setVisibility(false, false);
       this.world.setProceduralRunwayVisible(false);
@@ -2471,6 +2642,7 @@ class FszoomApp {
       this.settings.coldAndDark && this.settings.flightMode === 'cockpit_strict';
 
     const showRings = scenario === 'airborne';
+    const showPathway = scenario === 'pathway';
     const showBushfire = scenario === 'bushfire';
     const showCarrier = scenario === 'carrier';
     const showBush = scenario === 'bush_strip';
@@ -2478,11 +2650,14 @@ class FszoomApp {
       scenario === 'runway' ||
       (isColdStrict &&
         scenario !== 'free_flight' &&
+        scenario !== 'pathway' &&
         scenario !== 'bushfire' &&
         scenario !== 'carrier' &&
         scenario !== 'bush_strip');
 
     this.skyCourse.setEnabled(showRings);
+    this.pathwayAutopilot.setEnabled(showPathway);
+    this.pathwayAutopilot.setVisualsVisible(showPathway);
     this.bushfire.setEnabled(showBushfire);
     this.interactor.setBushfireActive(showBushfire);
     this.specialOps.setVisibility(showCarrier, showBush);
@@ -3090,6 +3265,15 @@ class FszoomApp {
     this.skyCourse.resetRace();
     this.specialOps.resetOpsState();
     this.bushfire.setAircraftCapacity(this.settings.aircraftId, this.isSupermanActive());
+    if (scenario === 'pathway') {
+      this.pathwayAutopilot.loadPathway(this.settings.pathwayId);
+      const pose = this.pathwayAutopilot.getStartPose();
+      startPos = new THREE.Vector3(0, pose.startAltM, 0);
+      headingDeg = pose.headingDeg;
+      this.lastPathwayTel = null;
+    } else {
+      this.lastPathwayTel = null;
+    }
     if (scenario === 'bushfire') {
       this.bushfire.configureForLocation({
         isGoogleTiles: this.world.isUsingGoogleTiles,
@@ -3256,6 +3440,21 @@ class FszoomApp {
 
         this.physics.step(dt, this.controls, groundY, armsInput, rawDt, this.currentWeather);
 
+        if (this.settings.launchScenario === 'pathway') {
+          this.lastPathwayTel = this.pathwayAutopilot.update(
+            dt,
+            this.physics.state,
+            this.controls,
+            armsInput,
+            supermanActive,
+            this.renderer.xr.isPresenting,
+            groundY,
+            (x, z) => this.world.sampleSurfaceAt(x, z)
+          );
+        } else {
+          this.lastPathwayTel = null;
+        }
+
         // Live 3D-Tiles ground guard after Super-Superman arrival so sharp peaks (e.g. Yakushima) never clip underground
         if (this.postTravelGroundGuardTimer > 0) {
           this.postTravelGroundGuardTimer = Math.max(0, this.postTravelGroundGuardTimer - dt);
@@ -3293,6 +3492,9 @@ class FszoomApp {
           this.physics.state.position.x = 0;
           this.physics.state.position.z = 0;
           this.world.resetGroundSample();
+          if (this.settings.launchScenario === 'pathway') {
+            this.pathwayAutopilot.onOriginRecentered(lat, lon, curGeo.baseElevationM);
+          }
           if (this.settings.lightingMode === 'live') {
             this.currentSolar = computeSolarState(lat, lon, 'live', this.settings.customTimeHour);
             this.world.applyEnvironment(this.currentSolar, this.currentWeather);
@@ -3504,11 +3706,21 @@ class FszoomApp {
                         )}°`
                   }`
               : '';
+          const pwHint =
+            this.lastPathwayTel?.active
+              ? `🗺️ ${this.lastPathwayTel.pathwayName.slice(0, 22).toUpperCase()} · ${this.lastPathwayTel.progressPct}% · ${formatSpeed(
+                  this.lastPathwayTel.targetSpeedKmh / 3.6,
+                  units
+                )} · AGL ${formatAltitude(this.lastPathwayTel.targetAglM, units)} · ${this.lastPathwayTel.status
+                  .replace('_', ' ')
+                  .toUpperCase()}`
+              : '';
           const bannerHint =
             pttHint ||
             travelHint ||
             this.fallbackBannerText ||
             this.guideBannerHint ||
+            this.lastPathwayTel?.bannerText ||
             this.lastFireTel?.bannerText ||
             this.lastOpsStatus?.bannerText ||
             this.lastCourseTel?.lastEventText ||
@@ -3516,7 +3728,7 @@ class FszoomApp {
           this.vrPlaque.update(
             dt,
             this.settings.flightMode,
-            bannerHint || this.interactor.activeStatusHint || fireHint || courseHint || tileHint,
+            bannerHint || this.interactor.activeStatusHint || pwHint || fireHint || courseHint || tileHint,
             this.voiceMic.enabled,
             micLevel,
             this.physics.state.warnings[0] || this.physics.state.cautions[0] || '',
@@ -3831,6 +4043,31 @@ class FszoomApp {
       }
     }
 
+    // Famous Pathways Autopilot live HUD card
+    const pwTel = this.lastPathwayTel;
+    const showPwCard = Boolean(pwTel && pwTel.active);
+    this.pathwayHudCard.classList.toggle('hidden', !showPwCard);
+    if (showPwCard && pwTel) {
+      this.pathwayHudTitle.textContent = `🗺️ ${pwTel.pathwayName}`;
+      this.pathwayStatusPill.textContent = pwTel.status.replace('_', ' ').toUpperCase();
+      this.pathwayStatusPill.className = `pathway-status-pill ${pwTel.status}`;
+      this.pathwayProgressFill.style.width = `${pwTel.progressPct}%`;
+      const nextStr = pwTel.nextLandmark
+        ? ` · Next: ${pwTel.nextLandmark} (${formatDistanceKm(pwTel.distToNextLandmarkM / 1000, units, 1)})`
+        : '';
+      this.pathwayHudMeta.textContent = `${pwTel.progressPct}% · ${formatDistanceKm(
+        pwTel.flownKm,
+        units,
+        1
+      )} / ${formatDistanceKm(pwTel.totalKm, units, 1)}${nextStr}`;
+      this.valApSpeed.textContent = formatSpeed(pwTel.targetSpeedKmh / 3.6, units);
+      this.valApAlt.textContent = formatAltitude(pwTel.targetAglM, units);
+      this.btnApPause.textContent = pwTel.paused ? '▶ Resume' : '⏸ Pause';
+      if (this.hudSelectPathway.value !== pwTel.pathwayId) {
+        this.hudSelectPathway.value = pwTel.pathwayId;
+      }
+    }
+
     // Center-top celebration / Super-Superman travel / fallback banner
     const tfBanner = this.lastTravelFrame
       ? `🚀 ${this.lastTravelFrame.destName} · ${formatDistanceKm(
@@ -3845,6 +4082,7 @@ class FszoomApp {
     const banner =
       tfBanner ||
       this.fallbackBannerText ||
+      pwTel?.bannerText ||
       fire?.bannerText ||
       ops?.bannerText ||
       course?.lastEventText ||

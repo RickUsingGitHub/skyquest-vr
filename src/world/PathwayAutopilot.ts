@@ -1,0 +1,794 @@
+import * as THREE from 'three';
+import { ArmsOutInput } from '../physics/FlightDynamics';
+import { ControlInputs, FlightState } from '../types';
+import { FamousPathway, getPathwayById, PathwayWaypoint } from './FamousPathways';
+
+export type PathwayStatus = 'on_route' | 'exploring' | 'returning' | 'paused' | 'completed';
+
+export interface PathwayTelemetry {
+  active: boolean;
+  pathwayId: string;
+  pathwayName: string;
+  country: string;
+  status: PathwayStatus;
+  progressPct: number;
+  flownKm: number;
+  totalKm: number;
+  crossTrackM: number;
+  targetSpeedKmh: number;
+  targetAglM: number;
+  nextLandmark: string;
+  distToNextLandmarkM: number;
+  reversed: boolean;
+  paused: boolean;
+  bannerText: string;
+}
+
+interface SplineSample {
+  lat: number;
+  lon: number;
+  elevM: number;
+  cumDistM: number;
+  x: number;
+  z: number;
+}
+
+interface PathwayLandmark {
+  name: string;
+  lat: number;
+  lon: number;
+  elevM: number;
+  cumDistM: number;
+  sprite: THREE.Sprite;
+  tex: THREE.CanvasTexture;
+}
+
+const EARTH_RADIUS_M = 6371000;
+
+function haversineM(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const dLat = THREE.MathUtils.degToRad(lat2 - lat1);
+  const dLon = THREE.MathUtils.degToRad(lon2 - lon1);
+  const p1 = THREE.MathUtils.degToRad(lat1);
+  const p2 = THREE.MathUtils.degToRad(lat2);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(p1) * Math.cos(p2) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * EARTH_RADIUS_M * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+function bearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const p1 = THREE.MathUtils.degToRad(lat1);
+  const p2 = THREE.MathUtils.degToRad(lat2);
+  const dLon = THREE.MathUtils.degToRad(lon2 - lon1);
+  const y = Math.sin(dLon) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dLon);
+  return (THREE.MathUtils.radToDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+function smootherstep(t: number): number {
+  const x = THREE.MathUtils.clamp(t, 0, 1);
+  return x * x * x * (x * (x * 6 - 15) + 10);
+}
+
+function wrapAngleRad(a: number): number {
+  return Math.atan2(Math.sin(a), Math.cos(a));
+}
+
+function catmullRom(p0: number, p1: number, p2: number, p3: number, t: number): number {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return (
+    0.5 *
+    (2 * p1 +
+      (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+  );
+}
+
+function makeLandmarkLabel(text: string, isEndpoint: boolean): { sprite: THREE.Sprite; tex: THREE.CanvasTexture } {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 96;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = isEndpoint ? 'rgba(12, 34, 58, 0.90)' : 'rgba(7, 17, 30, 0.80)';
+  ctx.strokeStyle = isEndpoint ? '#38bdf8' : 'rgba(125, 211, 252, 0.72)';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.roundRect(10, 12, 492, 72, 20);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = isEndpoint ? '#e0f2fe' : '#f1f5f9';
+  ctx.font = 'bold 28px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const label = text.length > 28 ? `${text.slice(0, 27)}…` : text;
+  ctx.fillText(label, 256, 48);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(
+    new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      depthWrite: false,
+      fog: true
+    })
+  );
+  return { sprite, tex };
+}
+
+export class PathwayAutopilot {
+  public readonly group = new THREE.Group();
+
+  private enabled = false;
+  private visualsVisible = true;
+  private pathway: FamousPathway = getPathwayById('great_wall');
+  private reversed = false;
+  private paused = false;
+  private completed = false;
+
+  private originLat = 40.354;
+  private originLon = 116.017;
+  private baseElevationM = 640;
+
+  private samples: SplineSample[] = [];
+  private totalLengthM = 1000;
+  private landmarks: PathwayLandmark[] = [];
+
+  private ribbonLine: THREE.Line | null = null;
+  private ribbonGeo: THREE.BufferGeometry | null = null;
+  private readonly ribbonMat = new THREE.LineBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.56
+  });
+
+  // Autopilot state
+  private targetSpeedKmh = 195;
+  private targetAglM = 180;
+  private curS = 0;
+  private nearestIdx = 0;
+  private manualOverrideTimer = 0;
+  private apAuthority = 1.0;
+  private currentBankRad = 0;
+  private smoothedGroundY = 0;
+  private groundInit = false;
+  private terrainSampleAccum = 0;
+  private sampledAheadY = 0;
+  private status: PathwayStatus = 'on_route';
+  private bannerText = '';
+  private bannerTimer = 0;
+
+  private readonly _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly _targetEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+  private readonly _targetQuat = new THREE.Quaternion();
+  private readonly _targetVel = new THREE.Vector3();
+  private readonly _fwd = new THREE.Vector3();
+
+  constructor(scene: THREE.Scene) {
+    this.group.name = 'pathway_autopilot';
+    this.group.visible = false;
+    scene.add(this.group);
+  }
+
+  public setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    this.group.visible = enabled && this.visualsVisible;
+    if (!enabled) {
+      this.manualOverrideTimer = 0;
+      this.apAuthority = 1.0;
+    }
+  }
+
+  public setVisualsVisible(visible: boolean): void {
+    this.visualsVisible = visible;
+    this.group.visible = this.enabled && visible;
+  }
+
+  public getPathway(): FamousPathway {
+    return this.pathway;
+  }
+
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
+  public isReversed(): boolean {
+    return this.reversed;
+  }
+
+  public getTargetSpeedKmh(): number {
+    return this.targetSpeedKmh;
+  }
+
+  public getTargetAglM(): number {
+    return this.targetAglM;
+  }
+
+  public setTargetSpeedKmh(kmh: number): void {
+    this.targetSpeedKmh = Math.round(THREE.MathUtils.clamp(kmh, 50, 1200));
+  }
+
+  public adjustSpeedKmh(delta: number): void {
+    this.setTargetSpeedKmh(this.targetSpeedKmh + delta);
+    this.setBanner(`AP Speed: ${this.targetSpeedKmh} km/h`, 1.8);
+  }
+
+  public setTargetAglM(aglM: number): void {
+    this.targetAglM = Math.round(THREE.MathUtils.clamp(aglM, 40, 1500));
+    this.rebuildVisualPositions();
+  }
+
+  public adjustAglM(delta: number): void {
+    this.setTargetAglM(this.targetAglM + delta);
+    this.setBanner(`AP Height AGL: ${this.targetAglM} m`, 1.8);
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    this.status = paused ? 'paused' : 'on_route';
+    this.setBanner(paused ? '⏸ Autopilot Paused — Free Flight' : '▶ Autopilot Resumed', 2.0);
+  }
+
+  public togglePaused(): boolean {
+    this.setPaused(!this.paused);
+    return this.paused;
+  }
+
+  public toggleReversed(): boolean {
+    this.reversed = !this.reversed;
+    this.rebuildSpline(this.originLat, this.originLon, this.baseElevationM);
+    this.curS = Math.max(0, this.totalLengthM - this.curS);
+    this.nearestIdx = this.findNearestIdxAround(0, 0, true);
+    this.completed = false;
+    this.paused = false;
+    this.manualOverrideTimer = 0;
+    this.apAuthority = 0.2;
+    this.setBanner(
+      this.reversed ? `⇄ Reversed: ${this.pathway.name}` : `⇄ Forward: ${this.pathway.name}`,
+      2.6
+    );
+    return this.reversed;
+  }
+
+  public loadPathway(pathwayId: string, resetDirection = true): FamousPathway {
+    this.pathway = getPathwayById(pathwayId);
+    if (resetDirection) this.reversed = false;
+    this.paused = false;
+    this.completed = false;
+    this.targetSpeedKmh = this.pathway.defaultSpeedKmh;
+    this.targetAglM = this.pathway.defaultAglM;
+    this.curS = 0;
+    this.nearestIdx = 0;
+    this.manualOverrideTimer = 0;
+    this.apAuthority = 1.0;
+    this.currentBankRad = 0;
+    this.groundInit = false;
+    this.status = 'on_route';
+
+    const wps = this.getOrderedWaypoints();
+    const first = wps[0];
+    this.originLat = first.lat;
+    this.originLon = first.lon;
+    this.baseElevationM = this.pathway.baseElevationM;
+    this.rebuildSpline(this.originLat, this.originLon, this.baseElevationM);
+    this.setBanner(`🗺️ ${this.pathway.name} · Autopilot Engaged`, 4.0);
+    return this.pathway;
+  }
+
+  public getStartPose(): {
+    lat: number;
+    lon: number;
+    baseElevationM: number;
+    startAltM: number;
+    headingDeg: number;
+  } {
+    const wps = this.getOrderedWaypoints();
+    const p0 = wps[0];
+    const p1 = wps[1] || p0;
+    const hdg = bearingDeg(p0.lat, p0.lon, p1.lat, p1.lon);
+    return {
+      lat: p0.lat,
+      lon: p0.lon,
+      baseElevationM: p0.elevM,
+      startAltM: this.targetAglM,
+      headingDeg: hdg
+    };
+  }
+
+  public onOriginRecentered(lat: number, lon: number, baseElevationM: number): void {
+    this.originLat = lat;
+    this.originLon = lon;
+    this.baseElevationM = baseElevationM;
+    this.groundInit = false;
+    this.rebuildVisualPositions();
+  }
+
+  private setBanner(text: string, durationSec: number): void {
+    this.bannerText = text;
+    this.bannerTimer = durationSec;
+  }
+
+  private getOrderedWaypoints(): PathwayWaypoint[] {
+    return this.reversed ? [...this.pathway.waypoints].reverse() : this.pathway.waypoints;
+  }
+
+  private latLonToLocalXZ(lat: number, lon: number): { x: number; z: number } {
+    const mPerLat = 111320;
+    const mPerLon = 111320 * Math.cos(THREE.MathUtils.degToRad(this.originLat));
+    return {
+      x: (lon - this.originLon) * mPerLon,
+      z: -(lat - this.originLat) * mPerLat
+    };
+  }
+
+  private clearVisuals(): void {
+    if (this.ribbonLine) {
+      this.group.remove(this.ribbonLine);
+      this.ribbonLine = null;
+    }
+    if (this.ribbonGeo) {
+      this.ribbonGeo.dispose();
+      this.ribbonGeo = null;
+    }
+    for (const lm of this.landmarks) {
+      this.group.remove(lm.sprite);
+      lm.sprite.material.dispose();
+      lm.tex.dispose();
+    }
+    this.landmarks.length = 0;
+  }
+
+  private rebuildSpline(originLat: number, originLon: number, baseElevationM: number): void {
+    this.originLat = originLat;
+    this.originLon = originLon;
+    this.baseElevationM = baseElevationM;
+    this.clearVisuals();
+
+    const wps = this.getOrderedWaypoints();
+    const n = wps.length;
+    if (n < 2) {
+      this.samples = [];
+      this.totalLengthM = 1;
+      return;
+    }
+
+    const subdivisions = Math.max(18, Math.min(36, Math.round(210 / (n - 1))));
+    const raw: SplineSample[] = [];
+    let accDist = 0;
+
+    for (let i = 0; i < n - 1; i++) {
+      const p0 = wps[Math.max(0, i - 1)];
+      const p1 = wps[i];
+      const p2 = wps[i + 1];
+      const p3 = wps[Math.min(n - 1, i + 2)];
+      const steps = i === n - 2 ? subdivisions : subdivisions;
+      for (let s = 0; s < steps; s++) {
+        const t = s / steps;
+        const lat = catmullRom(p0.lat, p1.lat, p2.lat, p3.lat, t);
+        const lon = catmullRom(p0.lon, p1.lon, p2.lon, p3.lon, t);
+        const elevM = Math.max(0, catmullRom(p0.elevM, p1.elevM, p2.elevM, p3.elevM, t));
+        if (raw.length > 0) {
+          const prev = raw[raw.length - 1];
+          accDist += haversineM(prev.lat, prev.lon, lat, lon);
+        }
+        const xz = this.latLonToLocalXZ(lat, lon);
+        raw.push({ lat, lon, elevM, cumDistM: accDist, x: xz.x, z: xz.z });
+      }
+    }
+
+    // Final exact waypoint
+    const lastWp = wps[n - 1];
+    const prev = raw[raw.length - 1];
+    accDist += haversineM(prev.lat, prev.lon, lastWp.lat, lastWp.lon);
+    const lastXz = this.latLonToLocalXZ(lastWp.lat, lastWp.lon);
+    raw.push({
+      lat: lastWp.lat,
+      lon: lastWp.lon,
+      elevM: lastWp.elevM,
+      cumDistM: accDist,
+      x: lastXz.x,
+      z: lastXz.z
+    });
+
+    this.samples = raw;
+    this.totalLengthM = Math.max(100, accDist);
+
+    // Build sky-ribbon Line
+    const verts = new Float32Array(raw.length * 3);
+    this.ribbonGeo = new THREE.BufferGeometry();
+    this.ribbonGeo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    this.ribbonLine = new THREE.Line(this.ribbonGeo, this.ribbonMat);
+    this.ribbonLine.frustumCulled = false;
+    this.group.add(this.ribbonLine);
+
+    // Build floating landmark sprites for named waypoints
+    for (let i = 0; i < wps.length; i++) {
+      const wp = wps[i];
+      if (!wp.label) continue;
+      // Find closest sample cumDistM for this waypoint
+      let bestD = Infinity;
+      let bestS = 0;
+      for (let k = 0; k < raw.length; k++) {
+        const d = haversineM(raw[k].lat, raw[k].lon, wp.lat, wp.lon);
+        if (d < bestD) {
+          bestD = d;
+          bestS = raw[k].cumDistM;
+        }
+      }
+      const { sprite, tex } = makeLandmarkLabel(wp.label, i === 0 || i === wps.length - 1);
+      this.group.add(sprite);
+      this.landmarks.push({
+        name: wp.label,
+        lat: wp.lat,
+        lon: wp.lon,
+        elevM: wp.elevM,
+        cumDistM: bestS,
+        sprite,
+        tex
+      });
+    }
+
+    this.rebuildVisualPositions();
+  }
+
+  private rebuildVisualPositions(): void {
+    if (!this.ribbonGeo || this.samples.length === 0) return;
+    const posAttr = this.ribbonGeo.attributes.position as THREE.BufferAttribute;
+    const arr = posAttr.array as Float32Array;
+    const ribbonLift = Math.max(45, this.targetAglM * 0.48);
+
+    for (let i = 0; i < this.samples.length; i++) {
+      const sp = this.samples[i];
+      const xz = this.latLonToLocalXZ(sp.lat, sp.lon);
+      sp.x = xz.x;
+      sp.z = xz.z;
+      arr[i * 3 + 0] = sp.x;
+      arr[i * 3 + 1] = sp.elevM - this.baseElevationM + ribbonLift;
+      arr[i * 3 + 2] = sp.z;
+    }
+    posAttr.needsUpdate = true;
+
+    for (const lm of this.landmarks) {
+      const xz = this.latLonToLocalXZ(lm.lat, lm.lon);
+      lm.sprite.position.set(xz.x, lm.elevM - this.baseElevationM + ribbonLift + 65, xz.z);
+    }
+  }
+
+  private findNearestIdxAround(px: number, pz: number, fullScan = false): number {
+    if (this.samples.length === 0) return 0;
+    let start = fullScan ? 0 : Math.max(0, this.nearestIdx - 28);
+    let end = fullScan ? this.samples.length - 1 : Math.min(this.samples.length - 1, this.nearestIdx + 36);
+    let bestIdx = this.nearestIdx;
+    let bestD2 = Infinity;
+    for (let i = start; i <= end; i++) {
+      const sp = this.samples[i];
+      const dx = sp.x - px;
+      const dz = sp.z - pz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestIdx = i;
+      }
+    }
+    // Global fallback if user wandered > 5 km off-course or switched direction
+    if (!fullScan && bestD2 > 5000 * 5000) {
+      return this.findNearestIdxAround(px, pz, true);
+    }
+    return bestIdx;
+  }
+
+  private sampleAtDistance(targetS: number): SplineSample {
+    const clamped = THREE.MathUtils.clamp(targetS, 0, this.totalLengthM);
+    const n = this.samples.length;
+    if (n === 0) {
+      return { lat: 0, lon: 0, elevM: 0, cumDistM: 0, x: 0, z: 0 };
+    }
+    for (let i = 1; i < n; i++) {
+      if (this.samples[i].cumDistM >= clamped) {
+        const a = this.samples[i - 1];
+        const b = this.samples[i];
+        const span = Math.max(0.001, b.cumDistM - a.cumDistM);
+        const t = (clamped - a.cumDistM) / span;
+        return {
+          lat: THREE.MathUtils.lerp(a.lat, b.lat, t),
+          lon: THREE.MathUtils.lerp(a.lon, b.lon, t),
+          elevM: THREE.MathUtils.lerp(a.elevM, b.elevM, t),
+          cumDistM: clamped,
+          x: THREE.MathUtils.lerp(a.x, b.x, t),
+          z: THREE.MathUtils.lerp(a.z, b.z, t)
+        };
+      }
+    }
+    return this.samples[n - 1];
+  }
+
+  public update(
+    dt: number,
+    state: FlightState,
+    controls: ControlInputs,
+    armsInput: ArmsOutInput | undefined,
+    supermanActive: boolean,
+    inVr: boolean,
+    groundY: number,
+    sampleSurfaceAt?: (x: number, z: number) => number | null
+  ): PathwayTelemetry {
+    if (!this.enabled || this.samples.length < 2) {
+      return {
+        active: false,
+        pathwayId: this.pathway.id,
+        pathwayName: this.pathway.name,
+        country: this.pathway.country,
+        status: 'paused',
+        progressPct: 0,
+        flownKm: 0,
+        totalKm: 0,
+        crossTrackM: 0,
+        targetSpeedKmh: this.targetSpeedKmh,
+        targetAglM: this.targetAglM,
+        nextLandmark: '',
+        distToNextLandmarkM: 0,
+        reversed: this.reversed,
+        paused: this.paused,
+        bannerText: ''
+      };
+    }
+
+    if (this.bannerTimer > 0) {
+      this.bannerTimer = Math.max(0, this.bannerTimer - dt);
+      if (this.bannerTimer === 0) this.bannerText = '';
+    }
+
+    // Update landmark visibility & smooth distance scaling
+    for (const lm of this.landmarks) {
+      const dist = Math.hypot(
+        lm.sprite.position.x - state.position.x,
+        lm.sprite.position.z - state.position.z
+      );
+      lm.sprite.visible = dist < 14000;
+      if (lm.sprite.visible) {
+        const s = THREE.MathUtils.clamp(dist / 1300, 1.0, 3.2);
+        lm.sprite.scale.set(170 * s, 32 * s, 1);
+      }
+    }
+
+    // Locate aircraft on spline
+    this.nearestIdx = this.findNearestIdxAround(state.position.x, state.position.z, false);
+    const nearest = this.samples[this.nearestIdx];
+    this.curS = nearest.cumDistM;
+    const crossTrackM = Math.hypot(nearest.x - state.position.x, nearest.z - state.position.z);
+
+    // Find next named landmark ahead
+    let nextLandmark = '';
+    let distToNextLandmarkM = 0;
+    for (const lm of this.landmarks) {
+      if (lm.cumDistM > this.curS + 60) {
+        nextLandmark = lm.name;
+        distToNextLandmarkM = Math.max(0, lm.cumDistM - this.curS);
+        break;
+      }
+    }
+    if (!nextLandmark && this.landmarks.length > 0) {
+      const last = this.landmarks[this.landmarks.length - 1];
+      nextLandmark = last.name;
+      distToNextLandmarkM = Math.max(0, this.totalLengthM - this.curS);
+    }
+
+    // Detect active manual flight steering (mouse free-look & VR head turns NEVER disengage autopilot!)
+    let userSteering = false;
+    if (supermanActive && armsInput?.superman) {
+      const sm = armsInput.superman;
+      userSteering =
+        sm.pose !== 'hover' ||
+        Math.abs(sm.hoverTurnRate) > 0.08 ||
+        Math.abs(sm.hoverClimbMps) > 0.4 ||
+        Math.abs(sm.hoverDriftForwardMps) > 0.4 ||
+        Math.abs(sm.hoverDriftRightMps) > 0.4;
+    } else if (armsInput) {
+      userSteering =
+        Math.abs(armsInput.pitch) > 0.14 ||
+        Math.abs(armsInput.roll) > 0.14 ||
+        Math.abs(armsInput.yaw) > 0.18;
+    } else {
+      userSteering =
+        Math.abs(controls.pitch) > 0.12 ||
+        Math.abs(controls.roll) > 0.12 ||
+        Math.abs(controls.yaw) > 0.18;
+    }
+
+    if (this.paused) {
+      this.status = 'paused';
+      this.apAuthority = 0;
+    } else if (userSteering) {
+      this.manualOverrideTimer = 1.6;
+      this.apAuthority *= Math.exp(-dt * 7.5);
+      this.status = 'exploring';
+    } else if (this.manualOverrideTimer > 0) {
+      this.manualOverrideTimer = Math.max(0, this.manualOverrideTimer - dt);
+      this.apAuthority *= Math.exp(-dt * 2.5);
+      this.status = 'exploring';
+    } else {
+      // Gently take back control over ~3s after player lets go, smoothly returning to route!
+      this.apAuthority = Math.min(1, this.apAuthority + dt * 0.34);
+      const auth = smootherstep(this.apAuthority);
+
+      if (this.curS >= this.totalLengthM - 150 && !this.completed) {
+        this.completed = true;
+        this.setBanner(`🏁 ${this.pathway.name} Complete! Click Reverse or pick another trail.`, 6.0);
+      }
+
+      if (this.completed) {
+        this.status = 'completed';
+      } else {
+        this.status = crossTrackM > 140 || auth < 0.85 ? 'returning' : 'on_route';
+      }
+
+      const speedMps = this.targetSpeedKmh / 3.6;
+
+      // Forward terrain look-ahead sampling (throttled for zero VR stutter)
+      this.terrainSampleAccum += dt;
+      if (sampleSurfaceAt && this.terrainSampleAccum >= 0.15) {
+        this.terrainSampleAccum = 0;
+        this._fwd.set(0, 0, -1).applyQuaternion(state.quaternion);
+        const hLen = Math.hypot(this._fwd.x, this._fwd.z) || 1;
+        const fx = this._fwd.x / hLen;
+        const fz = this._fwd.z / hLen;
+        const s1 = sampleSurfaceAt(state.position.x + fx * 320, state.position.z + fz * 320);
+        const s2 = sampleSurfaceAt(state.position.x + fx * 650, state.position.z + fz * 650);
+        this.sampledAheadY = Math.max(groundY, s1 ?? groundY, s2 ?? groundY);
+      } else if (!sampleSurfaceAt) {
+        this.sampledAheadY = groundY;
+      }
+
+      // Aim target: pure pursuit ahead along route (or gentle scenic orbit around finish landmark!)
+      let aimX: number;
+      let aimZ: number;
+      let aimSplineY: number;
+
+      if (this.completed) {
+        const end = this.samples[this.samples.length - 1];
+        const orbitR = Math.max(260, speedMps * 3.8);
+        const dx = state.position.x - end.x;
+        const dz = state.position.z - end.z;
+        const curAng = Math.atan2(dz, dx);
+        const nextAng = curAng + 0.42;
+        aimX = end.x + Math.cos(nextAng) * orbitR;
+        aimZ = end.z + Math.sin(nextAng) * orbitR;
+        aimSplineY = end.elevM - this.baseElevationM;
+      } else {
+        const lookAheadM = THREE.MathUtils.clamp(crossTrackM * 1.35 + speedMps * 3.8, 280, 2600);
+        const aimSample = this.sampleAtDistance(this.curS + lookAheadM);
+        aimX = aimSample.x;
+        aimZ = aimSample.z;
+        aimSplineY = aimSample.elevM - this.baseElevationM;
+      }
+
+      const rawTargetFloor = Math.max(groundY, this.sampledAheadY, aimSplineY);
+      if (!this.groundInit) {
+        this.smoothedGroundY = rawTargetFloor;
+        this.groundInit = true;
+      } else {
+        // Rise rapidly for approaching cliffs/ridges, descend gently over valleys
+        const rate = rawTargetFloor > this.smoothedGroundY ? 2.4 : 0.75;
+        this.smoothedGroundY = THREE.MathUtils.lerp(
+          this.smoothedGroundY,
+          rawTargetFloor,
+          1 - Math.exp(-dt * rate)
+        );
+      }
+      const desiredAltY = this.smoothedGroundY + this.targetAglM;
+
+      // Horizontal bearing steering (Three.js yaw = -atan2(dx, -dz))
+      const toAimX = aimX - state.position.x;
+      const toAimZ = aimZ - state.position.z;
+      const desiredYaw = Math.atan2(-toAimX, -toAimZ);
+
+      this._euler.setFromQuaternion(state.quaternion, 'YXZ');
+      const curYaw = this._euler.y;
+      const yawErr = wrapAngleRad(desiredYaw - curYaw);
+      const maxTurnRate = inVr ? 0.34 : 0.48;
+      const turnCmd = THREE.MathUtils.clamp(yawErr * 1.1, -maxTurnRate, maxTurnRate);
+      const nextYaw = curYaw + turnCmd * dt;
+
+      // Gentle coordinated bank angle proportional to turn rate
+      const maxBank = inVr ? 0.32 : 0.46;
+      const targetBank = supermanActive
+        ? THREE.MathUtils.clamp(turnCmd * 0.35, -0.22, 0.22)
+        : THREE.MathUtils.clamp((turnCmd * speedMps) / 9.81, -maxBank, maxBank);
+      this.currentBankRad = THREE.MathUtils.lerp(
+        this.currentBankRad,
+        targetBank,
+        1 - Math.exp(-dt * 4.5)
+      );
+
+      // Gentle vertical velocity to hug desired AGL
+      const maxClimb = Math.max(14, speedMps * 0.24);
+      const maxDescent = Math.max(12, speedMps * 0.20);
+      const desiredVy = THREE.MathUtils.clamp(
+        (desiredAltY - state.position.y) * 0.68,
+        -maxDescent,
+        maxClimb
+      );
+      const desiredPitch = THREE.MathUtils.clamp(
+        Math.atan2(desiredVy, Math.max(18, speedMps)),
+        -0.22,
+        0.26
+      );
+
+      this._targetEuler.set(desiredPitch, nextYaw, this.currentBankRad, 'YXZ');
+      this._targetQuat.setFromEuler(this._targetEuler);
+
+      const hSpeed = Math.sqrt(Math.max(1, speedMps * speedMps - desiredVy * desiredVy * 0.35));
+      this._targetVel.set(-Math.sin(nextYaw) * hSpeed, desiredVy, -Math.cos(nextYaw) * hSpeed);
+
+      // Undo Physics step position drift proportionally & apply smooth autopilot vector!
+      const prevX = state.position.x - state.velocity.x * dt;
+      const prevY = state.position.y - state.velocity.y * dt;
+      const prevZ = state.position.z - state.velocity.z * dt;
+
+      state.velocity.lerp(this._targetVel, auth * (1 - Math.exp(-dt * 4.8)));
+      state.quaternion.slerp(this._targetQuat, auth * (1 - Math.exp(-dt * 5.2)));
+
+      const blendedX = prevX + state.velocity.x * dt;
+      const blendedY = prevY + state.velocity.y * dt;
+      const blendedZ = prevZ + state.velocity.z * dt;
+      state.position.set(
+        THREE.MathUtils.lerp(state.position.x, blendedX, auth),
+        THREE.MathUtils.lerp(state.position.y, blendedY, auth),
+        THREE.MathUtils.lerp(state.position.z, blendedZ, auth)
+      );
+
+      // Safety ground floor cushion while AP has authority
+      const floorY = groundY + Math.max(30, this.targetAglM * 0.35);
+      if (state.position.y < floorY) {
+        state.position.y = THREE.MathUtils.lerp(state.position.y, floorY, auth);
+        if (state.velocity.y < 0) state.velocity.y = 0;
+      }
+
+      // Sync derived HUD metrics cleanly
+      const spd = state.velocity.length();
+      state.airspeedMps = spd;
+      state.airspeedKts = spd * 1.943844;
+      state.mach = spd / 340.3;
+      state.altitudeM = state.position.y;
+      state.altitudeFt = state.position.y * 3.28084;
+      state.aglM = Math.max(0, state.position.y - groundY);
+      state.verticalSpeedFpm = state.velocity.y * 196.8504;
+      this._euler.setFromQuaternion(state.quaternion, 'YXZ');
+      state.headingDeg = (THREE.MathUtils.radToDeg(-this._euler.y) + 360) % 360;
+      state.pitchDeg = THREE.MathUtils.radToDeg(this._euler.x);
+      state.rollDeg = THREE.MathUtils.radToDeg(-this._euler.z);
+      state.onGround = false;
+      state.stalled = false;
+      state.overspeed = false;
+      state.crashed = false;
+      state.warnings.length = 0;
+      state.cautions.length = 0;
+      if (!supermanActive) {
+        state.engineRunning = true;
+        state.engineRpmNorm = THREE.MathUtils.clamp(0.45 + spd / 160, 0.45, 1.05);
+      }
+    }
+
+    return {
+      active: true,
+      pathwayId: this.pathway.id,
+      pathwayName: this.pathway.name,
+      country: this.pathway.country,
+      status: this.status,
+      progressPct: Math.round(THREE.MathUtils.clamp((this.curS / this.totalLengthM) * 100, 0, 100)),
+      flownKm: Math.round((this.curS / 1000) * 10) / 10,
+      totalKm: Math.round((this.totalLengthM / 1000) * 10) / 10,
+      crossTrackM: Math.round(crossTrackM),
+      targetSpeedKmh: this.targetSpeedKmh,
+      targetAglM: this.targetAglM,
+      nextLandmark,
+      distToNextLandmarkM: Math.round(distToNextLandmarkM),
+      reversed: this.reversed,
+      paused: this.paused,
+      bannerText: this.bannerText
+    };
+  }
+}

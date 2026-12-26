@@ -169,7 +169,7 @@ export type WeatherMode = 'live' | 'clear' | 'partly_cloudy' | 'overcast' | 'rai
 
 export type LightingMode = 'live' | 'sunrise' | 'day' | 'golden' | 'night' | 'custom';
 
-export type LaunchScenario = 'free_flight' | 'airborne' | 'bushfire' | 'carrier' | 'bush_strip' | 'runway';
+export type LaunchScenario = 'free_flight' | 'airborne' | 'pathway' | 'bushfire' | 'carrier' | 'bush_strip' | 'runway';
 
 export interface LiveWeatherState {
   mode: WeatherMode;
@@ -209,6 +209,7 @@ export interface SimSettings {
   useProceduralBay: boolean; // Force built-in procedural bay even when bundled key is present
   tilesQuality: TilesQuality;
   locationId: string;
+  pathwayId: string;
   customLat: number;
   customLon: number;
   customAltM: number;
